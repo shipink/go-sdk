@@ -25,10 +25,12 @@ type meta struct {
 	Details []ErrorDetail `json:"details"`
 }
 
-type envelope[T any] struct {
-	Success *bool `json:"success"`
-	Meta    *meta `json:"meta"`
-	Data    *T    `json:"data"`
+// envelope keeps the data as it came, so an answer that says "failed" is
+// seen before anything tries to read its data.
+type envelope struct {
+	Success *bool           `json:"success"`
+	Meta    *meta           `json:"meta"`
+	Data    json.RawMessage `json:"data"`
 }
 
 // errorBody covers every error shape the API and its gateway produce.
@@ -99,20 +101,25 @@ func (t *tokenSource) get(ctx context.Context) (string, error) {
 		var err error
 		if body, err = t.request(ctx, map[string]string{"refresh_token": refresh}); err != nil {
 			var apiErr *Error
-			if !errors.As(err, &apiErr) {
-				return "", err // network, timeout, cancellation
+			if !errors.As(err, &apiErr) || !rejected(apiErr.StatusCode) {
+				return "", err // network, timeout, cancellation, or the login service is down
 			}
 			body = nil // the refresh token expired too: full login
+			t.mu.Lock()
+			if t.refresh == refresh {
+				t.refresh = "" // do not offer it again
+			}
+			t.mu.Unlock()
 		}
 	}
 	if body == nil {
 		var err error
 		if body, err = t.request(ctx, map[string]string{"username": t.c.username, "password": t.c.password}); err != nil {
 			var apiErr *Error
-			if errors.As(err, &apiErr) {
+			if errors.As(err, &apiErr) && rejected(apiErr.StatusCode) {
 				return "", &AuthError{Err: apiErr}
 			}
-			return "", err
+			return "", err // a 5xx from the login service says nothing about the password
 		}
 	}
 
@@ -128,6 +135,12 @@ func (t *tokenSource) get(ctx context.Context) (string, error) {
 	t.expires = t.c.now().Add(time.Duration(lifetime-margin) * time.Second)
 	t.mu.Unlock()
 	return body.AccessToken, nil
+}
+
+// rejected reports whether /token turned the credentials down, as opposed to
+// failing for a reason of its own (5xx, 429).
+func rejected(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden
 }
 
 // invalidate is called when the API rejected token: the next call gets a new one.
@@ -294,24 +307,30 @@ func decode[T any](raw []byte, status int) (data *T, total *int, ok bool, err er
 		return nil, nil, true, nil
 	}
 
-	var env envelope[T]
-	if json.Unmarshal(raw, &env) == nil {
+	unreadable := func(err error) *Error {
+		return &Error{StatusCode: status, Message: "the answer could not be read: " + err.Error(), Body: snippet(raw)}
+	}
+
+	body := raw
+	var env envelope
+	if json.Unmarshal(raw, &env) == nil && (env.Success != nil || env.Meta != nil || env.Data != nil) {
 		if env.Success != nil && !*env.Success {
 			return nil, nil, false, nil
 		}
-		if env.Data != nil || env.Meta != nil || env.Success != nil {
-			if env.Meta != nil {
-				total = env.Meta.Total
-			}
-			return env.Data, total, true, nil
+		if env.Meta != nil {
+			total = env.Meta.Total
 		}
+		if len(env.Data) == 0 || string(env.Data) == "null" {
+			return nil, total, true, nil
+		}
+		body = env.Data
 	}
 
-	var bare T
-	if err := json.Unmarshal(raw, &bare); err != nil {
-		return nil, nil, false, &Error{StatusCode: status, Message: "the answer could not be read: " + err.Error(), Body: snippet(raw)}
+	var value T
+	if err := json.Unmarshal(body, &value); err != nil {
+		return nil, nil, false, unreadable(err)
 	}
-	return &bare, nil, true, nil
+	return &value, total, true, nil
 }
 
 func readError(status int, raw []byte) *Error {

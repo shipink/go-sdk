@@ -72,7 +72,7 @@ type OrderBilling struct {
 	TaxID           string   `json:"tax_id,omitempty"`
 	SubTotal        float64  `json:"sub_total,omitempty"`
 	Shipping        float64  `json:"shipping,omitempty"`          // shipping fee, excluding VAT
-	ShippingTaxRate int      `json:"shipping_tax_rate,omitempty"` // VAT % for Shipping; 20 when omitted
+	ShippingTaxRate *int     `json:"shipping_tax_rate,omitempty"` // VAT % for Shipping; 20 when nil, so use Ptr(0) for 0%
 	Tax             float64  `json:"tax,omitempty"`
 	Discount        float64  `json:"discount,omitempty"`
 	Total           float64  `json:"total,omitempty"`

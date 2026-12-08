@@ -722,3 +722,97 @@ func TestUpdateSendsOnlyWhatIsSet(t *testing.T) {
 		t.Errorf("call = %+v", c)
 	}
 }
+
+// ─── Found in review ────────────────────────────────────────────────────────
+
+func TestAFailedAnswerIsAnErrorWhateverItsDataLooksLike(t *testing.T) {
+	env := setup(t, always(200, `{"success":false,"meta":{"code":"NOT_FOUND","message":"not found"},"data":[]}`))
+
+	order, err := env.client.Orders.Get(ctx, "x")
+
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Code != CodeNotFound || order != nil {
+		t.Errorf("order = %+v, err = %v", order, err)
+	}
+}
+
+func TestAnAnswerThatDoesNotFitIsAnErrorNotAnEmptyObject(t *testing.T) {
+	env := setup(t, always(200, `{"success":true,"data":{"id":"o1","price":"not a number"}}`))
+
+	order, err := env.client.Orders.Get(ctx, "o1")
+
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || !strings.Contains(apiErr.Message, "could not be read") || order != nil {
+		t.Errorf("order = %+v, err = %v", order, err)
+	}
+}
+
+func TestAZeroShippingTaxRateIsSent(t *testing.T) {
+	env := setup(t, always(200, oneOrder))
+
+	env.client.Orders.Create(ctx, &OrderCreateRequest{Billing: &OrderBilling{ShippingTaxRate: Ptr(0)}})
+	env.client.Orders.Create(ctx, &OrderCreateRequest{Billing: &OrderBilling{}})
+
+	calls := env.api.apiCalls()
+	if !strings.Contains(calls[0].Body, `"shipping_tax_rate":0`) {
+		t.Errorf("body = %s", calls[0].Body)
+	}
+	if strings.Contains(calls[1].Body, "shipping_tax_rate") {
+		t.Errorf("body = %s", calls[1].Body)
+	}
+}
+
+func TestALoginServiceThatIsDownIsNotAnAuthError(t *testing.T) {
+	env := setup(t, always(200, oneOrder))
+	env.api.token = func(call) (int, string, bool) { return 503, "<html>Service Unavailable</html>", true }
+
+	_, err := env.client.Orders.Get(ctx, "a")
+
+	var authErr *AuthError
+	var apiErr *Error
+	if errors.As(err, &authErr) || !errors.As(err, &apiErr) || apiErr.StatusCode != 503 {
+		t.Errorf("err = %#v", err)
+	}
+}
+
+func TestAFailingRefreshIsNotMistakenForAnExpiredOne(t *testing.T) {
+	env := setup(t, always(200, oneOrder))
+	env.client.Orders.Get(ctx, "a")
+
+	env.api.token = func(c call) (int, string, bool) { return 502, "", true }
+	env.now = env.now.Add(2 * time.Hour)
+	_, err := env.client.Orders.Get(ctx, "b")
+
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 502 {
+		t.Fatalf("err = %v", err)
+	}
+	tokens := env.api.tokenCalls() // login, failed refresh; no second login
+	if len(tokens) != 2 || !strings.Contains(tokens[1].Body, "refresh_token") {
+		t.Errorf("token calls = %+v", tokens)
+	}
+
+	// The refresh token is still good once the service is back.
+	env.api.token = nil
+	if _, err := env.client.Orders.Get(ctx, "c"); err != nil {
+		t.Fatal(err)
+	}
+	if last := env.api.tokenCalls()[2]; !strings.Contains(last.Body, "refresh-1") {
+		t.Errorf("token call = %+v", last)
+	}
+}
+
+func TestARejectedRefreshTokenIsNotOfferedAgain(t *testing.T) {
+	env := setup(t, always(200, oneOrder))
+	env.client.Orders.Get(ctx, "a")
+
+	env.api.token = func(c call) (int, string, bool) { return 401, `{"error":"invalid_grant"}`, true }
+	env.now = env.now.Add(2 * time.Hour)
+	env.client.Orders.Get(ctx, "b") // refresh rejected, login rejected
+	env.client.Orders.Get(ctx, "c") // login only
+
+	tokens := env.api.tokenCalls()
+	if len(tokens) != 4 || !strings.Contains(tokens[3].Body, "password") {
+		t.Errorf("token calls = %+v", tokens)
+	}
+}
