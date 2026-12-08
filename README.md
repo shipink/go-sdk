@@ -203,3 +203,7 @@ go test ./...
 ```
 
 The tests run against a local fake server. They make no calls to Shipink.
+
+## License
+
+[MIT](LICENSE)
